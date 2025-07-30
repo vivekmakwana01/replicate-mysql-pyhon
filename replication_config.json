@@ -1,0 +1,17 @@
+{
+  "aws": {
+    "host": "your-rds-endpoint",
+    "port": 3306,
+    "user": "your-username",
+    "password": "your-password",
+    "database": "source_db"
+  },
+  "local": {
+    "host": "localhost",
+    "port": 3306,
+    "user": "root",
+    "password": "",
+    "database": "destination_db"
+  },
+  "tables_with_data": ["users", "settings"]
+}
