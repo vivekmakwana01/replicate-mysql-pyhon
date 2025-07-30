@@ -10,14 +10,18 @@ BATCH_SIZE = 1000
 RECONNECT_ATTEMPTS = 3
 RECONNECT_DELAY = 5  # seconds
 
+def ensure_log_dirs():
+    os.makedirs("logs/success", exist_ok=True)
+    os.makedirs("logs/error", exist_ok=True)
+
 def load_config():
     with open(CONFIG_FILE, 'r') as f:
         return json.load(f)
 
-def get_logger(table_name):
-    os.makedirs("logs", exist_ok=True)
+def get_logger(table_name, had_error=False):
+    base_dir = "logs/error" if had_error else "logs/success"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    path = f"logs/{table_name}_{stamp}.log"
+    path = f"{base_dir}/{table_name}_{stamp}.log"
     def log(msg):
         with open(path, 'a') as lf:
             lf.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
@@ -83,6 +87,8 @@ def replicate():
     aws, local = config['aws'], config['local']
     tables_with_data = set(config.get('tables_with_data', []))
 
+    ensure_log_dirs()
+
     src_conn = connect_db(aws)
     dst_conn = connect_db(local)
     src_cursor = src_conn.cursor()
@@ -94,7 +100,8 @@ def replicate():
         tables = safe_execute_cnx(src_conn, fetch_all_tables, src_cursor)
 
         for table in tables:
-            log = get_logger(table)
+            had_error = False
+            log = get_logger(table, had_error=False)
             try:
                 ddl = safe_execute_cnx(src_conn, get_table_ddl, src_cursor, table)
                 safe_execute_cnx(dst_conn, drop_table, dst_cursor, table)
@@ -106,9 +113,10 @@ def replicate():
 
                 dst_conn.commit()
             except Exception as e:
+                had_error = True
+                log = get_logger(table, had_error=True)
                 log(f"ERROR: Failed replicating `{table}`: {e}")
                 dst_conn.rollback()
-
     finally:
         safe_execute_cnx(dst_conn, dst_cursor.execute, "SET FOREIGN_KEY_CHECKS = 1")
         src_cursor.close(); dst_cursor.close()
