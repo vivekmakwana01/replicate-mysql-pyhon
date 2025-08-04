@@ -10,9 +10,13 @@ BATCH_SIZE = 1000
 RECONNECT_ATTEMPTS = 3
 RECONNECT_DELAY = 5  # seconds
 
-def ensure_log_dirs():
-    os.makedirs("logs/success", exist_ok=True)
-    os.makedirs("logs/error", exist_ok=True)
+def ensure_log_dirs(dest_db=None):
+    # Create logs/<dest_db>/success and logs/<dest_db>/error
+    if dest_db:
+        os.makedirs(f"logs/{dest_db}/success", exist_ok=True)
+        os.makedirs(f"logs/{dest_db}/error", exist_ok=True)
+    else:
+        os.makedirs("logs", exist_ok=True)
 
 def load_config():
     with open(CONFIG_FILE, 'r') as f:
@@ -20,16 +24,15 @@ def load_config():
 
 def get_logger(table_name, had_error=False, failed_sql=None):
     if had_error:
-        base_dir = "logs/error"
+        base_dir = f"logs/{dest_db}/error"
     else:
-        base_dir = "logs/success"
+        base_dir = f"logs/{dest_db}/success"
     os.makedirs(base_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     path = f"{base_dir}/{table_name}_{stamp}.log"
     def log(msg):
         with open(path, 'a') as lf:
             lf.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
-    # If error and SQL provided, log it immediately too
     if had_error and failed_sql:
         log(f"ERROR_SQL: {failed_sql}")
     return log
@@ -93,8 +96,10 @@ def replicate():
     config = load_config()
     aws, local = config['aws'], config['local']
     tables_with_data = set(config.get('tables_with_data', []))
+    global dest_db
+    dest_db = local['database']
 
-    ensure_log_dirs()
+    ensure_log_dirs(dest_db)
 
     src_conn = connect_db(aws)
     dst_conn = connect_db(local)
@@ -108,6 +113,12 @@ def replicate():
 
         for table in tables:
             had_error = False
+            # Skip table if any log (success or error) already exists
+            for status in ("success", "error"):
+                ld = f"logs/{dest_db}/{status}"
+                if os.path.isdir(ld) and any(fn.startswith(f"{table}_") for fn in os.listdir(ld) if fn.endswith(".log")):
+                    print(f"Skipping table `{table}` (log already exists in `{dest_db}/{status}`)")  # optional console note
+                    continue
             log = get_logger(table, had_error=False)
             try:
                 # DDL
@@ -119,7 +130,6 @@ def replicate():
                 log(f"SUCCESS: Created `{table}`")
 
                 if table in tables_with_data:
-                    # Data copy uses many inserts - wrap each batch
                     current_sql = f"INSERT INTO `{table}` ... (batch of size {BATCH_SIZE})"
                     copy_table_data(src_conn, src_cursor, dst_cursor, table, log)
 
