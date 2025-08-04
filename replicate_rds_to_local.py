@@ -18,13 +18,20 @@ def load_config():
     with open(CONFIG_FILE, 'r') as f:
         return json.load(f)
 
-def get_logger(table_name, had_error=False):
-    base_dir = "logs/error" if had_error else "logs/success"
+def get_logger(table_name, had_error=False, failed_sql=None):
+    if had_error:
+        base_dir = "logs/error"
+    else:
+        base_dir = "logs/success"
+    os.makedirs(base_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     path = f"{base_dir}/{table_name}_{stamp}.log"
     def log(msg):
         with open(path, 'a') as lf:
             lf.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    # If error and SQL provided, log it immediately too
+    if had_error and failed_sql:
+        log(f"ERROR_SQL: {failed_sql}")
     return log
 
 def connect_db(cfg):
@@ -103,18 +110,23 @@ def replicate():
             had_error = False
             log = get_logger(table, had_error=False)
             try:
+                # DDL
                 ddl = safe_execute_cnx(src_conn, get_table_ddl, src_cursor, table)
+                current_sql = ddl
                 safe_execute_cnx(dst_conn, drop_table, dst_cursor, table)
+                current_sql = ddl
                 safe_execute_cnx(dst_conn, dst_cursor.execute, ddl)
                 log(f"SUCCESS: Created `{table}`")
 
                 if table in tables_with_data:
+                    # Data copy uses many inserts - wrap each batch
+                    current_sql = f"INSERT INTO `{table}` ... (batch of size {BATCH_SIZE})"
                     copy_table_data(src_conn, src_cursor, dst_cursor, table, log)
 
                 dst_conn.commit()
             except Exception as e:
                 had_error = True
-                log = get_logger(table, had_error=True)
+                log = get_logger(table, had_error=True, failed_sql=current_sql)
                 log(f"ERROR: Failed replicating `{table}`: {e}")
                 dst_conn.rollback()
     finally:
