@@ -11,18 +11,18 @@ RECONNECT_ATTEMPTS = 3
 RECONNECT_DELAY = 5  # seconds
 
 def ensure_log_dirs(dest_db=None):
-    # Create logs/<dest_db>/success and logs/<dest_db>/error
+    # Create logs/<dest_db>/success, error, data_inserted, data_skipped
     if dest_db:
         os.makedirs(f"logs/{dest_db}/success", exist_ok=True)
         os.makedirs(f"logs/{dest_db}/error", exist_ok=True)
-    else:
-        os.makedirs("logs", exist_ok=True)
+        os.makedirs(f"logs/{dest_db}/data_inserted", exist_ok=True)
+        os.makedirs(f"logs/{dest_db}/data_skipped", exist_ok=True)
 
 def load_config():
     with open(CONFIG_FILE, 'r') as f:
         return json.load(f)
 
-def get_logger(table_name, had_error=False, failed_sql=None):
+def get_logger(table_name, had_error=False, failed_sql=None, data_dir=None):
     if had_error:
         base_dir = f"logs/{dest_db}/error"
     else:
@@ -33,6 +33,13 @@ def get_logger(table_name, had_error=False, failed_sql=None):
     def log(msg):
         with open(path, 'a') as lf:
             lf.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+        if not had_error and data_dir:
+            try:
+                dpath = os.path.join(data_dir, f"{table_name}_{stamp}.log")
+                with open(dpath, 'a') as dlf:
+                    dlf.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+            except Exception:
+                pass
     if had_error and failed_sql:
         log(f"ERROR_SQL: {failed_sql}")
     return log
@@ -70,7 +77,7 @@ def get_table_ddl(src_cursor, table):
 def drop_table(dst_cursor, table):
     dst_cursor.execute(f"DROP TABLE IF EXISTS `{table}`")
 
-def copy_table_data(src_conn, src_cursor, dst_cursor, table, log):
+def copy_table_data(src_conn, src_cursor, dst_cursor, dst_conn, table, log):
     try:
         query = f"SELECT * FROM `{table}`"
         src_cursor.execute(query)
@@ -86,7 +93,7 @@ def copy_table_data(src_conn, src_cursor, dst_cursor, table, log):
                 break
             dst_cursor.executemany(insert, batch)
             total += len(batch)
-            dst_cursor.connection.commit()
+            dst_conn.commit()
         log(f"SUCCESS: Inserted {total} rows into `{table}`")
     except Exception as e:
         log(f"ERROR: Data copy failed for `{table}`: {e}")
@@ -113,15 +120,8 @@ def replicate():
 
         for table in tables:
             had_error = False
-            # Skip table if any log (success or error) already exists
-            for status in ("success", "error"):
-                ld = f"logs/{dest_db}/{status}"
-                if os.path.isdir(ld) and any(fn.startswith(f"{table}_") for fn in os.listdir(ld) if fn.endswith(".log")):
-                    print(f"Skipping table `{table}` (log already exists in `{dest_db}/{status}`)")  # optional console note
-                    continue
             log = get_logger(table, had_error=False)
             try:
-                # DDL
                 ddl = safe_execute_cnx(src_conn, get_table_ddl, src_cursor, table)
                 current_sql = ddl
                 safe_execute_cnx(dst_conn, drop_table, dst_cursor, table)
@@ -129,9 +129,22 @@ def replicate():
                 safe_execute_cnx(dst_conn, dst_cursor.execute, ddl)
                 log(f"SUCCESS: Created `{table}`")
 
-                if table in tables_with_data:
-                    current_sql = f"INSERT INTO `{table}` ... (batch of size {BATCH_SIZE})"
-                    copy_table_data(src_conn, src_cursor, dst_cursor, table, log)
+                count_cursor = src_conn.cursor()
+                count_cursor.execute(f"SELECT COUNT(*) FROM `{table}`")
+                row_count = count_cursor.fetchone()[0]
+                count_cursor.close()
+
+                should_insert = (row_count < 100) or (table in tables_with_data)
+                data_dir = (f"logs/{dest_db}/data_inserted"
+                            if should_insert else
+                            f"logs/{dest_db}/data_skipped")
+                log = get_logger(table, had_error=False, failed_sql=None, data_dir=data_dir)
+
+                if should_insert:
+                    current_sql = f"INSERT INTO `{table}` ... (batch {BATCH_SIZE})"
+                    copy_table_data(src_conn, src_cursor, dst_cursor, dst_conn, table, log)
+                else:
+                    log(f"SKIPPED_DATA_COPY: Table `{table}` has {row_count} rows")
 
                 dst_conn.commit()
             except Exception as e:
